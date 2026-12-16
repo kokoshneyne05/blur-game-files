@@ -1,0 +1,23 @@
+name: Upload verified game package
+on:
+  push:
+    branches: [stage-game-v1]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check and upload to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view game-v1 --json isDraft --jq .isDraft)" = true
+          cd package
+          sha256sum -c SHA256SUMS
+          gh release upload game-v1 --clobber ./*
