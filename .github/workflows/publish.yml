@@ -1,7 +1,7 @@
 name: Upload verified game package
 on:
   push:
-    branches: [stage-game-v1]
+    branches: ['stage-game-v1-*']
 permissions:
   contents: write
 jobs:
@@ -19,5 +19,5 @@ jobs:
           set -euo pipefail
           test "$(gh release view game-v1 --json isDraft --jq .isDraft)" = true
           cd package
-          sha256sum -c SHA256SUMS
+          sha256sum -c ../checksums
           gh release upload game-v1 --clobber ./*
