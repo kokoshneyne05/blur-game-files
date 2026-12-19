@@ -1,4 +1,4 @@
-name: BLUR GitHub Raw probe
+name: Publish BLUR direct browser files
 on:
   push:
     branches: [browser-assets-v1]
@@ -8,32 +8,23 @@ permissions:
 concurrency: blur-raw-release
 jobs:
   publish:
-    if: github.repository == 'kokoshneyne05/blur-game-files'
+    if: github.repository == 'kokoshneyne05/blur-game-files' && github.ref == 'refs/heads/browser-assets-v1'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
     env:
       GITHUB_TOKEN: ${{ github.token }}
     steps:
-      - name: Fetch and verify the existing public release part
+      - name: Fetch and verify original GitHub release assets
         shell: bash
         run: |
           set -euo pipefail
           git init -q
           git config user.name github-actions[bot]
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config core.compression 0
+          git config gc.auto 0
           git remote add origin https://github.com/kokoshneyne05/blur-game-files.git
           git fetch -q --depth=1 origin "$GITHUB_SHA"
           git switch -q -c browser-assets-v1 FETCH_HEAD
           test "$GITHUB_REF" = refs/heads/browser-assets-v1
-          mkdir -p game-v2
-          base=https://github.com/kokoshneyne05/blur-game-files/releases/download/game-v2
-          curl -fLsS --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 15 --max-time 120 --max-filesize 32004408 -o game-v2/part-0000.z "$base/part-0000.z"
-          curl -fLsS --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 15 --max-time 60 --max-filesize 250139 -o game-v2/manifest.json "$base/manifest.json"
-          printf '%s  %s\n' 418affd24d3af61dbfcbb032368aee7a5342d71720ccdb47dcefe649b8605935 game-v2/part-0000.z 0eed715c7fb6dfd536def450a111612bf4b2263da4e8f86b4d6be5a1b9fa2de2 game-v2/manifest.json | sha256sum --check --strict
-          test "$(stat -c %s game-v2/part-0000.z)" = 32004408
-          git add -- game-v2/part-0000.z game-v2/manifest.json
-          git commit -q -m 'Stage one verified BLUR file for browser Raw testing'
-          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
-          echo "::add-mask::$auth"
-          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push -q origin HEAD:refs/heads/browser-assets-v1
-          git rev-parse HEAD
+          python3 .github/publish-blur-raw.py
