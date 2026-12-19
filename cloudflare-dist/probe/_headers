@@ -1,0 +1,10 @@
+/*
+  Access-Control-Allow-Origin: https://blur-web-launcher.vercel.app
+  X-Content-Type-Options: nosniff
+  X-Robots-Tag: noindex
+/data-24m.bin
+  Cache-Control: public, max-age=86400
+/game-source/catalog.json
+  Cache-Control: public, max-age=300
+/game-source/game-v2/*
+  Cache-Control: public, max-age=86400
