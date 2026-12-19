@@ -1,0 +1,200 @@
+name: Update BLUR static assets
+
+on:
+  push:
+    branches: [cf-static-dist]
+    paths:
+      - 'cloudflare-dist/**'
+      - '.github/workflows/deploy-blur-static.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blur-files-probe-production
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'kokoshneyne05/blur-game-files' && github.ref == 'refs/heads/cf-static-dist' && github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: cloudflare-dist
+      - name: Test asset builder without credentials
+        working-directory: cloudflare-dist
+        shell: bash
+        run: python3 -m unittest discover -s tests -v
+
+  publish:
+    if: github.repository == 'kokoshneyne05/blur-game-files' && github.ref == 'refs/heads/cf-static-dist' && github.event.repository.fork == false
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: blur-cloudflare
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: cloudflare-dist
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check public deployment configuration
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.BLUR_CF_ACCOUNT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]]; then
+            echo '::error::Configure the non-secret BLUR_CF_ACCOUNT_ID GitHub variable in blur-cloudflare.'
+            exit 1
+          fi
+      - name: Prepare pinned Wrangler without credentials
+        timeout-minutes: 5
+        shell: bash
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          cli_dir="$RUNNER_TEMP/blur-cf-cli"
+          mkdir -m 700 -- "$cli_dir"
+          cd "$cli_dir"
+          npm --userconfig /dev/null --registry https://registry.npmjs.org \
+            install --ignore-scripts --no-audit --no-fund --save-exact --no-progress wrangler@4.176.0
+          installed="$(node -p 'require("./node_modules/wrangler/package.json").version')"
+          test "$installed" = '4.176.0'
+          ./node_modules/.bin/wrangler --version
+      - name: Build exact pinned release without credentials
+        working-directory: cloudflare-dist
+        timeout-minutes: 17
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u scripts/build.py --jobs 12 --deadline-seconds 900
+          python3 - "$RUNNER_TEMP/blur-cf-cli/wrangler.versions.json" <<'PY'
+          import hashlib, json, pathlib, sys, tomllib
+
+          base = pathlib.Path.cwd().resolve()
+          config = tomllib.loads((base / 'wrangler.toml').read_text())
+          expected_routes = [{'pattern': 'blur-files.abdm.dpdns.org', 'custom_domain': True}]
+          if config.get('name') != 'blur-files-probe' or config.get('routes') != expected_routes:
+              raise SystemExit('The repository configuration no longer names the existing BLUR Worker and domain.')
+          if config.get('assets', {}).get('directory') != './dist' or config.get('main'):
+              raise SystemExit('Expected static-only ./dist; refusing a script or another path.')
+          root = base / 'dist'
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit('Builder did not produce the expected real static directory.')
+          pack = root / 'game-source'
+          catalog = json.loads((pack / 'catalog.json').read_bytes())
+          if catalog.get('tag') != 'game-v2':
+              raise SystemExit('Unexpected launcher catalog tag; change the reviewed release pin and launcher together.')
+          manifest_raw = (pack / 'game-v2' / 'manifest.json').read_bytes()
+          if hashlib.sha256(manifest_raw).hexdigest() != catalog.get('manifestHash'):
+              raise SystemExit('Built manifest no longer matches the catalog digest.')
+          parts = json.loads(manifest_raw)['parts']
+          split = 24 * 1024 * 1024
+          expected = {'_headers', 'index.html', 'probe.js', 'data-24m.bin',
+                      'game-source/catalog.json', 'game-source/game-v2/manifest.json'}
+          for index, part in enumerate(parts):
+              path = f'game-source/game-v2/part-{index:04d}.z'
+              length = part['size']
+              slices = ((path, length),) if length <= split else ((path + '.0', split), (path + '.1', length - split))
+              for name, size in slices:
+                  file = root / name
+                  if file.is_symlink() or not file.is_file() or file.stat().st_size != size or size > split:
+                      raise SystemExit(f'Built asset does not match the manifest/split plan: {name}')
+                  expected.add(name)
+          actual = set()
+          for file in root.rglob('*'):
+              if file.is_symlink():
+                  raise SystemExit('Unexpected symbolic link in static output.')
+              if file.is_file():
+                  actual.add(file.relative_to(root).as_posix())
+          if actual != expected:
+              raise SystemExit('Static output has extra or missing files; will not publish.')
+          # Intentionally omit routes, triggers, scripts, build hooks, bindings,
+          # and non-versioned settings when invoking the credentialed commands.
+          generated = {
+              'name': 'blur-files-probe',
+              'compatibility_date': config['compatibility_date'],
+              'send_metrics': False,
+              'assets': {'directory': str(root), 'html_handling': 'auto-trailing-slash', 'not_found_handling': 'none'},
+          }
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(generated) + '\n')
+          print(f'Validated {len(expected)} paths, including the static header config. No triggers or Worker script.')
+          PY
+      - name: Skip stale branch builds
+        id: fresh
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          remote="$(timeout 30s git ls-remote --exit-code https://github.com/kokoshneyne05/blur-game-files.git refs/heads/cf-static-dist)"
+          read -r sha ref <<< "$remote"
+          if [[ "$sha" != "$GITHUB_SHA" || "$ref" != 'refs/heads/cf-static-dist' ]]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            echo 'Skipped superseded cf-static-dist revision.'
+          else
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload and activate the verified static Worker version
+        if: steps.fresh.outputs.ready == 'true'
+        shell: bash
+        timeout-minutes: 14
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.BLUR_CF_DEPLOY_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.BLUR_CF_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+          WRANGLER_LOG_SANITIZE: 'true'
+        run: |
+          set -euo pipefail
+          if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo '::error::The blur-cloudflare environment has no BLUR_CF_DEPLOY_TOKEN secret.'
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/blur-cf-cli"
+          cli="$PWD/node_modules/.bin/wrangler"
+          cfg="$PWD/wrangler.versions.json"
+          result="$(mktemp)"
+          trap 'rm -f -- "$result"' EXIT
+          WRANGLER_OUTPUT_FILE_PATH="$result" "$cli" versions upload --config "$cfg" \
+            --message "GitHub ${GITHUB_SHA}"
+          version="$(python3 - "$result" <<'PY'
+          import json, pathlib, re, sys
+          records = [json.loads(row) for row in pathlib.Path(sys.argv[1]).read_text().splitlines() if row.strip()]
+          uploads = [row for row in records if row.get('type') == 'version-upload']
+          if len(uploads) != 1 or uploads[0].get('worker_name') != 'blur-files-probe':
+              raise SystemExit('Expected exactly one successful version upload for blur-files-probe.')
+          version = uploads[0].get('version_id')
+          if not isinstance(version, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', version):
+              raise SystemExit('Wrangler did not return a valid Worker version ID.')
+          print(version)
+          PY
+          )"
+          "$cli" versions deploy "${version}@100%" --config "$cfg" --yes --message "GitHub ${GITHUB_SHA}"
+      - name: Verify the public catalog, manifest and CORS without credentials
+        if: steps.fresh.outputs.ready == 'true'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke="$(mktemp -d)"
+          trap 'rm -rf -- "$smoke"' EXIT
+          source='https://blur-files.abdm.dpdns.org/game-source'
+          for path in catalog.json game-v2/manifest.json; do
+            name="${path##*/}"
+            curl --fail --silent --show-error --retry 4 --retry-all-errors --retry-max-time 80 \
+              --proto '=https' --max-time 18 -H 'Origin: https://blur-web-launcher.vercel.app' \
+              -H 'Accept-Encoding: identity' -D "$smoke/headers" -o "$smoke/$name" \
+              "$source/$path?check=$GITHUB_SHA"
+            cmp "$smoke/$name" "cloudflare-dist/dist/game-source/$path"
+            tr -d '\r' < "$smoke/headers" | grep -iqx 'access-control-allow-origin: https://blur-web-launcher.vercel.app'
+          done
+          echo 'Live metadata matches the pinned bytes and permits the launcher origin.'
